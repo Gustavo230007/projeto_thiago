@@ -1,38 +1,46 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status
-from sqlalchemy import Column, Integer, String, create_engine
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
+from fastapi import FastAPI, APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 from passlib.context import CryptContext
+import sqlite3
 
+app = FastAPI()
 
-SQLALCHEMY_DATABASE_URL = "sqlite:///./test.db"
-engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
-
-
-class User(Base):
-    __tablename__ = "users"
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String)
-    email = Column(String, unique=True, index=True)
-    password = Column(String)
-
-
-Base.metadata.create_all(bind=engine)
-
+DATABASE = "test.db"
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+# -------------------------
+# BANCO DE DADOS (SQL PURO)
+# -------------------------
 
+def get_connection():
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def criar_tabelas():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            password TEXT NOT NULL
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+# Cria a tabela ao iniciar a aplicação
+criar_tabelas()
+
+# -------------------------
+# SCHEMAS
+# -------------------------
 
 class UserCreate(BaseModel):
     name: str
@@ -43,24 +51,42 @@ class OrderUpdate(BaseModel):
     item: Optional[str] = None
     quantidade: Optional[int] = None
 
-
-app = FastAPI()
+# -------------------------
+# ROTAS DE AUTENTICAÇÃO
+# -------------------------
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
 
 @auth_router.post("/criar_conta")
-async def criar_usuario(user_data: UserCreate, db: Session = Depends(get_db)):
-    usuario_existente = db.query(User).filter(User.email == user_data.email).first()
+async def criar_usuario(user_data: UserCreate):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT id FROM users WHERE email = ?",
+        (user_data.email,)
+    )
+    usuario_existente = cursor.fetchone()
+
     if usuario_existente:
+        conn.close()
         raise HTTPException(status_code=400, detail="Email já cadastrado")
-    
+
     hashed_password = pwd_context.hash(user_data.password)
-    novo_usuario = User(name=user_data.name, email=user_data.email, password=hashed_password)
-    
-    db.add(novo_usuario)
-    db.commit()
+
+    cursor.execute(
+        "INSERT INTO users (name, email, password) VALUES (?, ?, ?)",
+        (user_data.name, user_data.email, hashed_password)
+    )
+
+    conn.commit()
+    conn.close()
+
     return {"mensagem": "Usuário criado com sucesso!"}
 
+# -------------------------
+# ROTAS DE PEDIDOS
+# -------------------------
 
 order_router = APIRouter(prefix="/order", tags=["order"])
 
@@ -70,12 +96,18 @@ async def listar_pedidos():
 
 @order_router.put("/{order_id}")
 async def atualizar_pedido(order_id: int, order: OrderUpdate):
-    return {"mensagem": f"Pedido {order_id} atualizado", "dados": order}
+    return {
+        "mensagem": f"Pedido {order_id} atualizado",
+        "dados": order
+    }
 
 @order_router.delete("/{order_id}")
 async def deletar_pedido(order_id: int):
     return {"mensagem": f"Pedido {order_id} deletado com sucesso"}
 
+# -------------------------
+# REGISTRO DAS ROTAS
+# -------------------------
 
 app.include_router(auth_router)
 app.include_router(order_router)
